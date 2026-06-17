@@ -1073,47 +1073,72 @@ func (p *DownloadProgress) GetStatus() (int, int, int) {
 
 // FileManager tracks files for cleanup on interrupt
 type FileManager struct {
-	outputDir  string
-	decompress bool
-	// Tracks files that are being processed
-	pendingFiles map[string]bool // gz files being downloaded or decompressed
-	mu           sync.Mutex
+	// Files currently being processed (not yet completed)
+	pendingGzFiles  map[string]bool
+	pendingLogFiles map[string]bool
+	// All files handled during this session (for final cleanup)
+	allGzFiles  map[string]bool
+	allLogFiles map[string]bool
+	mu          sync.Mutex
 }
 
-func (fm *FileManager) AddPending(path string) {
+func (fm *FileManager) AddPendingGz(gzPath, logPath string) {
 	fm.mu.Lock()
-	fm.pendingFiles[path] = true
+	fm.pendingGzFiles[gzPath] = true
+	if logPath != "" {
+		fm.pendingLogFiles[logPath] = true
+	}
+	fm.allGzFiles[gzPath] = true
+	if logPath != "" {
+		fm.allLogFiles[logPath] = true
+	}
 	fm.mu.Unlock()
 }
 
-func (fm *FileManager) RemovePending(path string) {
+func (fm *FileManager) MarkGzCompleted(gzPath string) {
 	fm.mu.Lock()
-	delete(fm.pendingFiles, path)
+	delete(fm.pendingGzFiles, gzPath)
+	fm.mu.Unlock()
+}
+
+func (fm *FileManager) MarkLogCompleted(logPath string) {
+	fm.mu.Lock()
+	delete(fm.pendingLogFiles, logPath)
 	fm.mu.Unlock()
 }
 
 func (fm *FileManager) Cleanup() {
 	fm.mu.Lock()
-	files := make([]string, 0, len(fm.pendingFiles))
-	for path := range fm.pendingFiles {
-		files = append(files, path)
+	gzFiles := make([]string, 0, len(fm.pendingGzFiles))
+	for path := range fm.pendingGzFiles {
+		gzFiles = append(gzFiles, path)
 	}
-	fm.pendingFiles = make(map[string]bool)
+	logFiles := make([]string, 0, len(fm.pendingLogFiles))
+	for path := range fm.pendingLogFiles {
+		logFiles = append(logFiles, path)
+	}
+	// Also get all gz files if in decompress mode
+	allGz := make([]string, 0, len(fm.allGzFiles))
+	for path := range fm.allGzFiles {
+		allGz = append(allGz, path)
+	}
 	fm.mu.Unlock()
 
 	fmt.Printf("\nCleaning up incomplete files...\n")
 
-	for _, path := range files {
+	// Clean pending files (in progress)
+	for _, path := range gzFiles {
+		os.Remove(path)
+		fmt.Printf("  Removed: %s\n", filepath.Base(path))
+	}
+	for _, path := range logFiles {
 		os.Remove(path)
 		fmt.Printf("  Removed: %s\n", filepath.Base(path))
 	}
 
-	if fm.decompress {
-		gzFiles, _ := filepath.Glob(filepath.Join(fm.outputDir, "*.gz"))
-		for _, f := range gzFiles {
-			os.Remove(f)
-			fmt.Printf("  Removed: %s\n", filepath.Base(f))
-		}
+	// Clean all gz files handled this session
+	for _, path := range allGz {
+		os.Remove(path)
 	}
 }
 
@@ -1134,9 +1159,10 @@ func downloadAllFiles(downloads []DownloadInfo, outputDir string, decompress boo
 	}
 
 	fileManager := &FileManager{
-		outputDir:    outputDir,
-		decompress:   decompress,
-		pendingFiles: make(map[string]bool),
+		pendingGzFiles:  make(map[string]bool),
+		pendingLogFiles: make(map[string]bool),
+		allGzFiles:      make(map[string]bool),
+		allLogFiles:     make(map[string]bool),
 	}
 
 	// Setup signal handler for Ctrl+C
@@ -1171,23 +1197,28 @@ func downloadAllFiles(downloads []DownloadInfo, outputDir string, decompress boo
 			defer func() { <-sem }()
 
 			gzPath := filepath.Join(outputDir, info.Filename)
-			fileManager.AddPending(gzPath)
+			logPath := ""
+			if decompress {
+				logPath = filepath.Join(outputDir, strings.TrimSuffix(info.Filename, ".gz"))
+			}
+			fileManager.AddPendingGz(gzPath, logPath)
 
 			err := downloadFile(info.URL, gzPath, client)
 			if err != nil {
-				fileManager.RemovePending(gzPath)
+				fileManager.MarkGzCompleted(gzPath)
+				if logPath != "" {
+					fileManager.MarkLogCompleted(logPath)
+				}
 				os.Remove(gzPath)
 				progress.IncrementFailed(info.Filename, err)
 				return
 			}
 
 			if decompress {
-				logFilename := strings.TrimSuffix(info.Filename, ".gz")
-				logPath := filepath.Join(outputDir, logFilename)
-
 				err = decompressGz(gzPath, logPath)
 				if err != nil {
-					fileManager.RemovePending(gzPath)
+					fileManager.MarkGzCompleted(gzPath)
+					fileManager.MarkLogCompleted(logPath)
 					os.Remove(gzPath)
 					os.Remove(logPath)
 					progress.IncrementFailed(info.Filename, fmt.Errorf("decompress: %v", err))
@@ -1195,9 +1226,10 @@ func downloadAllFiles(downloads []DownloadInfo, outputDir string, decompress boo
 				}
 
 				os.Remove(gzPath)
-				fileManager.RemovePending(gzPath)
+				fileManager.MarkGzCompleted(gzPath)
+				fileManager.MarkLogCompleted(logPath)
 			} else {
-				fileManager.RemovePending(gzPath)
+				fileManager.MarkGzCompleted(gzPath)
 			}
 
 			progress.IncrementCompleted(info.Filename)
@@ -1205,17 +1237,14 @@ func downloadAllFiles(downloads []DownloadInfo, outputDir string, decompress boo
 	}
 
 	wg.Wait()
-
-	// Signal normal completion (stops signal handler)
 	close(doneChan)
 
-	// Final cleanup of any remaining .gz files
-	if decompress {
-		files, _ := filepath.Glob(filepath.Join(outputDir, "*.gz"))
-		for _, f := range files {
-			os.Remove(f)
-		}
+	// Final cleanup of gz files handled this session
+	fileManager.mu.Lock()
+	for path := range fileManager.allGzFiles {
+		os.Remove(path)
 	}
+	fileManager.mu.Unlock()
 
 	total, completed, failed := progress.GetStatus()
 	fmt.Printf("\nDownload complete: %d/%d succeeded, %d failed\n", completed, total, failed)
