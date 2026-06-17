@@ -2,20 +2,30 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/net/html"
 )
 
 // LogEntry represents a parsed CDN log entry
@@ -755,37 +765,659 @@ func expandFiles(patterns []string) ([]string, error) {
 	return files, nil
 }
 
-func main() {
-	topN := flag.Int("n", 100, "Number of top items to display")
-	flag.Parse()
+// DownloadInfo represents a log file download entry
+type DownloadInfo struct {
+	Date     string
+	Size     int64
+	URL      string
+	Filename string
+}
 
-	files := flag.Args()
-	if len(files) == 0 {
-		fmt.Println("Usage: qingcloud-cdnlog-analyzer [-n N] <files...>")
-		fmt.Println("  files: one or more log files or glob patterns (e.g., *.log)")
-		fmt.Println("  -n:    number of top items to display (default: 100)")
-		os.Exit(1)
-	}
-
-	// Expand file patterns
-	expandedFiles, err := expandFiles(files)
+// Parse HTML file and extract download links
+func parseHTMLDownloadLinks(htmlFile string) ([]DownloadInfo, error) {
+	f, err := os.Open(htmlFile)
 	if err != nil {
-		fmt.Printf("Error expanding file patterns: %v\n", err)
+		return nil, fmt.Errorf("cannot open HTML file: %v", err)
+	}
+	defer f.Close()
+
+	doc, err := html.Parse(f)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse HTML: %v", err)
+	}
+
+	var downloads []DownloadInfo
+	var traverse func(*html.Node)
+
+	traverse = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "table" {
+			// Found a table, look for tbody
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == html.ElementNode && c.Data == "tbody" {
+					// Parse rows in tbody
+					for row := c.FirstChild; row != nil; row = row.NextSibling {
+						if row.Type == html.ElementNode && row.Data == "tr" {
+							downloads = append(downloads, parseTableRow(row))
+						}
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			traverse(c)
+		}
+	}
+
+	traverse(doc)
+	return downloads, nil
+}
+
+// Parse a single table row
+func parseTableRow(row *html.Node) DownloadInfo {
+	var info DownloadInfo
+	var colIndex int
+
+	for cell := row.FirstChild; cell != nil; cell = cell.NextSibling {
+		if cell.Type != html.ElementNode || cell.Data != "td" {
+			continue
+		}
+
+		switch colIndex {
+		case 0:
+			info.Date = getCellText(cell)
+		case 1:
+			sizeStr := strings.TrimSpace(getCellText(cell))
+			size, _ := strconv.ParseInt(sizeStr, 10, 64)
+			info.Size = size
+		case 2:
+			info.URL = getDownloadLink(cell)
+			info.Filename = extractFilename(info.URL)
+		}
+		colIndex++
+	}
+
+	return info
+}
+
+// Get text content from a cell
+func getCellText(n *html.Node) string {
+	var text string
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.TextNode {
+			text += c.Data
+		} else if c.Type == html.ElementNode {
+			text += getCellText(c)
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
+// Get download link from a cell
+func getDownloadLink(n *html.Node) string {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && c.Data == "a" {
+			for _, attr := range c.Attr {
+				if attr.Key == "href" {
+					return attr.Val
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// Extract filename from URL
+func extractFilename(urlStr string) string {
+	parsed, err := url.Parse(urlStr)
+	if err != nil {
+		return ""
+	}
+	return path.Base(parsed.Path)
+}
+
+// TimeRange represents a time filter range
+type TimeRange struct {
+	Date      string // YYYY-MM-DD
+	StartTime string // HHMM (optional)
+	EndTime   string // HHMM (optional)
+}
+
+// Pre-compiled regex for time range parsing
+var timeRangeRegex = regexp.MustCompile(`^(\d{4})-(\d{1,2})-(\d{1,2})(?:-(\d{4})-(\d{4})|-(\d{4}))?$`)
+
+// Parse time range parameter
+func parseTimeRange(timeStr string) (*TimeRange, error) {
+	if timeStr == "" {
+		return nil, nil
+	}
+
+	matches := timeRangeRegex.FindStringSubmatch(timeStr)
+	if matches == nil {
+		return nil, fmt.Errorf("invalid time format: %s", timeStr)
+	}
+
+	year := matches[1]
+	month, _ := strconv.Atoi(matches[2])
+	day, _ := strconv.Atoi(matches[3])
+
+	date := fmt.Sprintf("%s-%02d-%02d", year, month, day)
+
+	tr := &TimeRange{Date: date}
+
+	if matches[6] != "" {
+		tr.StartTime = matches[6]
+		tr.EndTime = matches[6]
+	} else if matches[4] != "" && matches[5] != "" {
+		tr.StartTime = matches[4]
+		tr.EndTime = matches[5]
+	}
+
+	return tr, nil
+}
+
+// Check if a download entry matches the time range
+func matchesTimeRange(info DownloadInfo, tr *TimeRange) bool {
+	if tr == nil {
+		return true // No filter, match all
+	}
+
+	// Extract date/time from filename
+	// Filename format: 2026-06-16-2330-2359_cdn.example.com.log.gz
+	filename := info.Filename
+	if !strings.HasPrefix(filename, tr.Date) {
+		return false
+	}
+
+	// If no time specified, match all for that date
+	if tr.StartTime == "" {
+		return true
+	}
+
+	// Extract time part from filename
+	// After date, format is: -HHMM-HHMM_...
+	timePart := strings.TrimPrefix(filename, tr.Date+"-")
+	if timePart == filename {
+		// No time part in filename
+		return tr.StartTime == ""
+	}
+
+	// Parse time from filename (HHMM-HHMM)
+	timeFields := strings.Split(timePart, "-")
+	if len(timeFields) < 2 {
+		return false
+	}
+
+	fileStartTime := timeFields[0]
+	fileEndTime := strings.Split(timeFields[1], "_")[0] // Remove domain part
+
+	// Check if ranges overlap
+	return timeOverlap(fileStartTime, fileEndTime, tr.StartTime, tr.EndTime)
+}
+
+// Check if two time ranges overlap
+func timeOverlap(start1, end1, start2, end2 string) bool {
+	// Convert HHMM to comparable integers
+	s1, _ := strconv.Atoi(start1)
+	e1, _ := strconv.Atoi(end1)
+	s2, _ := strconv.Atoi(start2)
+	e2, _ := strconv.Atoi(end2)
+
+	// Ranges overlap if one doesn't end before the other starts
+	return s1 <= e2 && s2 <= e1
+}
+
+// Filter downloads by time range
+func filterByTimeRange(downloads []DownloadInfo, tr *TimeRange) []DownloadInfo {
+	if tr == nil {
+		return downloads
+	}
+
+	var filtered []DownloadInfo
+	for _, dl := range downloads {
+		if matchesTimeRange(dl, tr) {
+			filtered = append(filtered, dl)
+		}
+	}
+	return filtered
+}
+
+// Get the latest date from downloads
+func getLatestDate(downloads []DownloadInfo) string {
+	var latestDate string
+	for _, dl := range downloads {
+		// Extract date from filename: 2026-06-16-2330-2359_cdn.xxx.log.gz
+		filename := dl.Filename
+		if len(filename) >= 10 {
+			date := filename[:10] // YYYY-MM-DD
+			if date > latestDate {
+				latestDate = date
+			}
+		}
+	}
+	return latestDate
+}
+
+// Download a single file
+func downloadFile(url, outputPath string, client *http.Client) error {
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("download failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download failed: status %d", resp.StatusCode)
+	}
+
+	f, err := os.Create(outputPath)
+	if err != nil {
+		return fmt.Errorf("cannot create file: %v", err)
+	}
+	defer f.Close()
+
+	_, err = io.Copy(f, resp.Body)
+	return err
+}
+
+// Decompress gz file
+func decompressGz(gzPath, outputPath string) error {
+	gzFile, err := os.Open(gzPath)
+	if err != nil {
+		return err
+	}
+	defer gzFile.Close()
+
+	gzReader, err := gzip.NewReader(gzFile)
+	if err != nil {
+		return err
+	}
+	defer gzReader.Close()
+
+	outFile, err := os.Create(outputPath)
+	if err != nil {
+		return err
+	}
+	defer outFile.Close()
+
+	_, err = io.Copy(outFile, gzReader)
+	return err
+}
+
+// Download progress tracker
+type DownloadProgress struct {
+	Total     int
+	Completed int
+	Failed    int
+	mu        sync.Mutex
+}
+
+func (p *DownloadProgress) IncrementCompleted(filename string) {
+	p.mu.Lock()
+	p.Completed++
+	fmt.Printf("\r[%d/%d] ✓ %s", p.Completed, p.Total, filename)
+	p.mu.Unlock()
+}
+
+func (p *DownloadProgress) IncrementFailed(filename string, err error) {
+	p.mu.Lock()
+	p.Failed++
+	fmt.Printf("\r[%d/%d] ✗ %s: %v\n", p.Completed+1, p.Total, filename, err)
+	p.mu.Unlock()
+}
+
+func (p *DownloadProgress) GetStatus() (int, int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Total, p.Completed, p.Failed
+}
+
+// FileManager tracks files for cleanup on interrupt
+type FileManager struct {
+	outputDir  string
+	decompress bool
+	// Tracks files that are being processed
+	pendingFiles map[string]bool // gz files being downloaded or decompressed
+	mu           sync.Mutex
+}
+
+func (fm *FileManager) AddPending(path string) {
+	fm.mu.Lock()
+	fm.pendingFiles[path] = true
+	fm.mu.Unlock()
+}
+
+func (fm *FileManager) RemovePending(path string) {
+	fm.mu.Lock()
+	delete(fm.pendingFiles, path)
+	fm.mu.Unlock()
+}
+
+func (fm *FileManager) Cleanup() {
+	fm.mu.Lock()
+	files := make([]string, 0, len(fm.pendingFiles))
+	for path := range fm.pendingFiles {
+		files = append(files, path)
+	}
+	fm.pendingFiles = make(map[string]bool)
+	fm.mu.Unlock()
+
+	fmt.Printf("\nCleaning up incomplete files...\n")
+
+	for _, path := range files {
+		os.Remove(path)
+		fmt.Printf("  Removed: %s\n", filepath.Base(path))
+	}
+
+	if fm.decompress {
+		gzFiles, _ := filepath.Glob(filepath.Join(fm.outputDir, "*.gz"))
+		for _, f := range gzFiles {
+			os.Remove(f)
+			fmt.Printf("  Removed: %s\n", filepath.Base(f))
+		}
+	}
+}
+
+// Download all files with progress display and cleanup on interrupt
+func downloadAllFiles(downloads []DownloadInfo, outputDir string, decompress bool, maxConcurrent int) error {
+	// Create output directory
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		return fmt.Errorf("cannot create output directory: %v", err)
+	}
+
+	// Create HTTP client with timeout
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+	}
+
+	progress := &DownloadProgress{
+		Total: len(downloads),
+	}
+
+	fileManager := &FileManager{
+		outputDir:    outputDir,
+		decompress:   decompress,
+		pendingFiles: make(map[string]bool),
+	}
+
+	// Setup signal handler for Ctrl+C
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	doneChan := make(chan struct{})
+
+	go func() {
+		select {
+		case sig := <-sigChan:
+			fmt.Printf("\n\nReceived signal: %v\n", sig)
+			fileManager.Cleanup()
+			os.Exit(1)
+		case <-doneChan:
+			signal.Stop(sigChan)
+			return
+		}
+	}()
+
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+
+	fmt.Printf("Starting download of %d files...\n", len(downloads))
+
+	for _, dl := range downloads {
+		wg.Add(1)
+		go func(info DownloadInfo) {
+			defer wg.Done()
+
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			gzPath := filepath.Join(outputDir, info.Filename)
+			fileManager.AddPending(gzPath)
+
+			err := downloadFile(info.URL, gzPath, client)
+			if err != nil {
+				fileManager.RemovePending(gzPath)
+				os.Remove(gzPath)
+				progress.IncrementFailed(info.Filename, err)
+				return
+			}
+
+			if decompress {
+				logFilename := strings.TrimSuffix(info.Filename, ".gz")
+				logPath := filepath.Join(outputDir, logFilename)
+
+				err = decompressGz(gzPath, logPath)
+				if err != nil {
+					fileManager.RemovePending(gzPath)
+					os.Remove(gzPath)
+					os.Remove(logPath)
+					progress.IncrementFailed(info.Filename, fmt.Errorf("decompress: %v", err))
+					return
+				}
+
+				os.Remove(gzPath)
+				fileManager.RemovePending(gzPath)
+			} else {
+				fileManager.RemovePending(gzPath)
+			}
+
+			progress.IncrementCompleted(info.Filename)
+		}(dl)
+	}
+
+	wg.Wait()
+
+	// Signal normal completion (stops signal handler)
+	close(doneChan)
+
+	// Final cleanup of any remaining .gz files
+	if decompress {
+		files, _ := filepath.Glob(filepath.Join(outputDir, "*.gz"))
+		for _, f := range files {
+			os.Remove(f)
+		}
+	}
+
+	total, completed, failed := progress.GetStatus()
+	fmt.Printf("\nDownload complete: %d/%d succeeded, %d failed\n", completed, total, failed)
+
+	return nil
+}
+
+// Run download command
+func runDownloadCommand(htmlFile, outputDir string, decompress bool, maxConcurrent int, timeStr string) error {
+	fmt.Printf("Parsing HTML file: %s\n", htmlFile)
+
+	downloads, err := parseHTMLDownloadLinks(htmlFile)
+	if err != nil {
+		return err
+	}
+
+	if len(downloads) == 0 {
+		return fmt.Errorf("no download links found in HTML file")
+	}
+
+	// Parse time range filter
+	tr, err := parseTimeRange(timeStr)
+	if err != nil {
+		return err
+	}
+
+	// If no time range specified, default to latest day
+	if tr == nil {
+		latestDate := getLatestDate(downloads)
+		if latestDate != "" {
+			fmt.Printf("No time filter specified, downloading latest day: %s\n", latestDate)
+			tr = &TimeRange{Date: latestDate}
+			downloads = filterByTimeRange(downloads, tr)
+		}
+	} else {
+		fmt.Printf("Time filter: %s\n", timeStr)
+		downloads = filterByTimeRange(downloads, tr)
+	}
+
+	if len(downloads) == 0 {
+		return fmt.Errorf("no log files match the specified time range")
+	}
+
+	// Calculate total size
+	var totalSize int64
+	for _, dl := range downloads {
+		totalSize += dl.Size
+	}
+
+	fmt.Printf("Found %d log files, total size: %s\n", len(downloads), formatBytes(totalSize))
+	fmt.Printf("Output directory: %s\n", outputDir)
+	fmt.Printf("Decompress: %v\n", decompress)
+	fmt.Printf("Max concurrent downloads: %d\n\n", maxConcurrent)
+
+	return downloadAllFiles(downloads, outputDir, decompress, maxConcurrent)
+}
+
+func main() {
+	// Subcommand: download
+	downloadCmd := flag.NewFlagSet("download", flag.ExitOnError)
+	htmlFile := downloadCmd.String("html", "", "HTML file containing CDN log download table")
+	outputDir := downloadCmd.String("output", "logs", "Output directory for downloaded files")
+	noDecompress := downloadCmd.Bool("no-decompress", false, "Keep .gz files without decompressing")
+	maxConcurrent := downloadCmd.Int("concurrent", 5, "Maximum concurrent downloads")
+	timeRange := downloadCmd.String("time", "", "Time range filter (YYYY-MM-DD, YYYY-MM-DD-HHMM, or YYYY-MM-DD-HHMM-HHMM)")
+
+	// Subcommand: analyze (default)
+	analyzeCmd := flag.NewFlagSet("analyze", flag.ExitOnError)
+	topN := analyzeCmd.Int("n", 100, "Number of top items to display")
+
+	if len(os.Args) < 2 {
+		printUsage()
 		os.Exit(1)
 	}
 
-	if len(expandedFiles) == 0 {
-		fmt.Println("No files found matching the specified patterns")
-		os.Exit(1)
-	}
+	switch os.Args[1] {
+	case "download":
+		downloadCmd.Parse(os.Args[2:])
+		if *htmlFile == "" {
+			fmt.Println("Error: -html parameter is required")
+			downloadCmd.Usage()
+			os.Exit(1)
+		}
+		decompress := !*noDecompress
+		if err := runDownloadCommand(*htmlFile, *outputDir, decompress, *maxConcurrent, *timeRange); err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
 
-	// Run TUI
-	p := tea.NewProgram(
-		initialModel(expandedFiles, *topN),
-		tea.WithAltScreen(),
-	)
-	if _, err := p.Run(); err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
+	case "analyze":
+		analyzeCmd.Parse(os.Args[2:])
+		files := analyzeCmd.Args()
+		if len(files) == 0 {
+			fmt.Println("Usage: qingcloud-cdnlog-analyzer analyze [-n N] <files...>")
+			fmt.Println("  files: one or more log files or glob patterns (e.g., *.log)")
+			fmt.Println("  -n:    number of top items to display (default: 100)")
+			os.Exit(1)
+		}
+
+		// Expand file patterns
+		expandedFiles, err := expandFiles(files)
+		if err != nil {
+			fmt.Printf("Error expanding file patterns: %v\n", err)
+			os.Exit(1)
+		}
+
+		if len(expandedFiles) == 0 {
+			fmt.Println("No files found matching the specified patterns")
+			os.Exit(1)
+		}
+
+		// Run TUI
+		p := tea.NewProgram(
+			initialModel(expandedFiles, *topN),
+			tea.WithAltScreen(),
+		)
+		if _, err := p.Run(); err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+
+	default:
+		// Legacy mode: if first arg looks like a file, treat as analyze
+		if _, err := os.Stat(os.Args[1]); err == nil {
+			topN := flag.Int("n", 100, "Number of top items to display")
+			flag.Parse()
+
+			files := flag.Args()
+			if len(files) == 0 {
+				printUsage()
+				os.Exit(1)
+			}
+
+			expandedFiles, err := expandFiles(files)
+			if err != nil {
+				fmt.Printf("Error expanding file patterns: %v\n", err)
+				os.Exit(1)
+			}
+
+			if len(expandedFiles) == 0 {
+				fmt.Println("No files found matching the specified patterns")
+				os.Exit(1)
+			}
+
+			p := tea.NewProgram(
+				initialModel(expandedFiles, *topN),
+				tea.WithAltScreen(),
+			)
+			if _, err := p.Run(); err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
+		} else {
+			printUsage()
+			os.Exit(1)
+		}
 	}
+}
+
+func printUsage() {
+	fmt.Println("QingCloud CDN Log Analyzer")
+	fmt.Println()
+	fmt.Println("Usage:")
+	fmt.Println("  qingcloud-cdnlog-analyzer <command> [options]")
+	fmt.Println()
+	fmt.Println("Commands:")
+	fmt.Println("  analyze  Analyze CDN log files (interactive TUI)")
+	fmt.Println("  download Batch download CDN log files from HTML")
+	fmt.Println()
+	fmt.Println("Analyze options:")
+	fmt.Println("  -n N     Number of top items to display (default: 100)")
+	fmt.Println("  files    Log files to analyze (*.log or glob patterns)")
+	fmt.Println()
+	fmt.Println("Download options:")
+	fmt.Println("  -html FILE      HTML file containing download table (required)")
+	fmt.Println("  -output DIR     Output directory (default: logs)")
+	fmt.Println("  -no-decompress  Keep .gz files without decompressing")
+	fmt.Println("  -concurrent N   Max concurrent downloads (default: 5)")
+	fmt.Println("  -time RANGE     Time range filter (see below)")
+	fmt.Println()
+	fmt.Println("Time range formats:")
+	fmt.Println("  YYYY-MM-DD            Download all logs for that day")
+	fmt.Println("  YYYY-MM-DD-HHMM       Download logs for specific time point")
+	fmt.Println("  YYYY-MM-DD-HHMM-HHMM  Download logs within time range")
+	fmt.Println()
+	fmt.Println("Examples:")
+	fmt.Println("  -time 2026-06-16                # All logs on June 16")
+	fmt.Println("  -time 2026-06-16-2230           # Logs at 22:30")
+	fmt.Println("  -time 2026-06-16-2000-2300      # Logs from 20:00 to 23:00")
+	fmt.Println()
+	fmt.Println("How to get table.html:")
+	fmt.Println("  1. Log in to QingCloud console (https://console.qingcloud.com)")
+	fmt.Println("  2. Go to CDN service -> Log download page")
+	fmt.Println("  3. View the log list table in browser")
+	fmt.Println("  4. Right-click on the table -> Inspect element")
+	fmt.Println("  5. Copy the <table> HTML element (including <tbody>)")
+	fmt.Println("  6. Save it to a file (e.g., table.html)")
+	fmt.Println()
+	fmt.Println("Examples:")
+	fmt.Println("  qingcloud-cdnlog-analyzer analyze -n 50 *.log")
+	fmt.Println("  qingcloud-cdnlog-analyzer analyze logs/*.log")
+	fmt.Println("  qingcloud-cdnlog-analyzer download -html table.html")
+	fmt.Println("  qingcloud-cdnlog-analyzer download -html table.html -time 2026-06-16")
+	fmt.Println("  qingcloud-cdnlog-analyzer download -html table.html -time 2026-06-16-2030-2259")
 }

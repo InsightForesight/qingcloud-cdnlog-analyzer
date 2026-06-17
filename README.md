@@ -12,6 +12,7 @@
 - ✅ TOP N 被拒绝访问的User-Agent (4xx状态码)
 - ✅ 分屏展示，可切换屏幕
 - ✅ 滚动浏览功能
+- ✅ 批量下载 CDN 日志文件
 
 ## 编译
 
@@ -28,24 +29,107 @@ make build
 
 ## 使用方法
 
+程序提供两个子命令：`analyze`（分析日志）和 `download`（批量下载）。
+
+### 分析日志 (analyze)
+
 ```bash
 # 分析单个文件
-./qingcloud-cdnlog-analyzer log.txt
+./qingcloud-cdnlog-analyzer analyze log.txt
 
 # 分析多个文件
-./qingcloud-cdnlog-analyzer log1.txt log2.txt log3.txt
+./qingcloud-cdnlog-analyzer analyze log1.txt log2.txt log3.txt
 
 # 使用通配符
-./qingcloud-cdnlog-analyzer *.log
-./qingcloud-cdnlog-analyzer /var/log/nginx/access*.log
+./qingcloud-cdnlog-analyzer analyze *.log
+./qingcloud-cdnlog-analyzer analyze /var/log/nginx/access*.log
 
 # 指定TOP N数量 (默认为100)
-./qingcloud-cdnlog-analyzer -n 50 log.txt
-./qingcloud-cdnlog-analyzer -n 20 *.log
+./qingcloud-cdnlog-analyzer analyze -n 50 log.txt
+./qingcloud-cdnlog-analyzer analyze -n 20 *.log
+
+# 简写模式（直接指定文件）
+./qingcloud-cdnlog-analyzer log.txt
+./qingcloud-cdnlog-analyzer -n 50 *.log
 
 # 安装到系统
 make install
-qingcloud-cdnlog-analyzer *.log
+qingcloud-cdnlog-analyzer analyze *.log
+```
+
+### 批量下载日志 (download)
+
+从青云 CDN 日志下载页面的 HTML 表格中批量下载日志文件。
+
+```bash
+# 基本用法（下载后自动解压为 .log 文件）
+./qingcloud-cdnlog-analyzer download -html table.html
+
+# 指定输出目录（默认为 logs）
+./qingcloud-cdnlog-analyzer download -html table.html -output mylogs
+
+# 保留 .gz 文件不解压
+./qingcloud-cdnlog-analyzer download -html table.html -no-decompress
+
+# 指定并发下载数（默认为5）
+./qingcloud-cdnlog-analyzer download -html table.html -concurrent 10
+
+# 使用时间范围过滤
+./qingcloud-cdnlog-analyzer download -html table.html -time 2026-06-16
+./qingcloud-cdnlog-analyzer download -html table.html -time 2026-06-16-2230
+./qingcloud-cdnlog-analyzer download -html table.html -time 2026-06-16-2030-2259
+```
+
+**注意：** 如果不指定 `-time` 参数，默认下载最近一天的日志文件。
+
+#### 时间范围过滤
+
+使用 `-time` 参数可以筛选指定时间段的日志：
+
+| 格式 | 说明 | 示例 |
+|------|------|------|
+| `YYYY-MM-DD` | 下载当天的所有日志 | `-time 2026-06-16` |
+| `YYYY-MM-DD-HHMM` | 下载指定时间点的日志 | `-time 2026-06-16-2230` |
+| `YYYY-MM-DD-HHMM-HHMM` | 下载指定时间区间的日志 | `-time 2026-06-16-2030-2259` |
+
+**示例说明：**
+- `-time 2026-06-16`：下载 2026年6月16日 所有时段的日志文件
+- `-time 2026-06-16-2230`：仅下载 22:30 时间段的日志
+- `-time 2026-06-16-2030-2259`：下载 20:30 到 22:59 之间所有时段的日志
+
+**时间格式支持：** 月份和日期可以不带前导零，如 `2026-6-16` 等同于 `2026-06-16`。
+
+#### 中断处理
+
+下载过程中按 `Ctrl+C` 中断时，程序会自动清理：
+- 正在下载但未完成的 `.gz` 文件
+- 已下载但未解压的 `.gz` 文件
+
+已成功下载并解压的 `.log` 文件会保留。
+
+#### 如何获取 table.html
+
+table.html 文件需要从青云控制台获取：
+
+1. 登录青云控制台：https://console.qingcloud.com
+2. 进入 **CDN 服务** -> **日志下载** 页面
+3. 在浏览器中查看日志列表表格
+4. 右键点击表格 -> **检查元素** (Inspect)
+5. 找到 `<table>` 元素（包含 `<tbody>`），复制整个 table 的 HTML
+6. 将复制的内容保存为文件，例如 `table.html`
+
+**示例 table.html 结构：**
+```html
+<table class="table table-bordered table-hover">
+  <tbody>
+    <tr>
+      <td>2026-06-16 23:30-23:59</td>
+      <td>12345678</td>
+      <td><a href="http://.../xxx.log.gz?wskey=...">下载</a></td>
+    </tr>
+    <!-- 更多行... -->
+  </tbody>
+</table>
 ```
 
 ## 界面操作
